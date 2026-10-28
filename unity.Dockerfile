@@ -4,7 +4,7 @@
 # Parity with maker-builder is inherited, not copied: the base is the exact image the amd64 agents
 # run (moongate buildkite/cabin/agent-amd64-patch.yaml), built from agent.Dockerfile by
 # ./build-agent.py. Bump it there first, then here.
-ARG BASE_IMAGE="containers.oodalolly.camp/buildkite-agent@sha256:7d89fe6a85edf79d79e6d21901fcc42421ffc24d2d88a70f4b878bf99cc39ae1"
+ARG BASE_IMAGE="containers.oodalolly.camp/buildkite-agent@sha256:65e83bd70f7951bd1cefc63789553c5b99deee1f3c14f04f10d7dcdb963fab7a"
 
 # Unity's archives (~7 GB) come from a host-side cache, never the network, when built by ./build-unity.py:
 # it downloads each archive once into ~/.cache/unity3d-buildkite and replaces these empty stages

@@ -172,6 +172,17 @@ RUN apt-get update -qq -y \
   && rm -rf /var/lib/apt/lists/* \
   && playwright --version
 
+# FluidSynth and FFmpeg for Chordzy's pitch-detection corpus delivery and phone corpus
+# (Chordzy ci/pitch-performance/{LearnerProbe,LearnerEvaluation,PhoneCorpus}.cs render through
+# TuneWeb/Server/Songs/Generators/VideoTools.cs, which looks for `fluidsynth` and `ffmpeg` on PATH and
+# fails the job with dependency=tool-missing:fluidsynth otherwise, as corpus delivery 6746 did on
+# 2026-10-28). A late layer, so the browser and Playwright layers above stay cached.
+RUN apt-get update -qq -y \
+  && apt-get install -qq -y --no-install-recommends fluidsynth ffmpeg \
+  && rm -rf /var/lib/apt/lists/* \
+  && fluidsynth --version \
+  && ffmpeg -version | head -1
+
 # MySQL server for Chordzy's development requests (Chordzy Docs/Plans/DEV-SPEEDUP.md A4): migration
 # rehearsal and the web-runtime recipe start a private, loopback-only mysqld inside the request's
 # --network=none sandbox, as uid 65532, with a throwaway datadir. Same version as production (RDS
