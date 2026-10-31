@@ -178,10 +178,50 @@ RUN apt-get update -qq -y \
 # fails the job with dependency=tool-missing:fluidsynth otherwise, as corpus delivery 6746 did on
 # 2026-10-28). A late layer, so the browser and Playwright layers above stay cached.
 RUN apt-get update -qq -y \
-  && apt-get install -qq -y --no-install-recommends fluidsynth ffmpeg \
+  && apt-get install -qq -y --no-install-recommends fluidsynth ffmpeg python3.13-venv \
   && rm -rf /var/lib/apt/lists/* \
   && fluidsynth --version \
   && ffmpeg -version | head -1
+
+#### CHORDZY RUN-TIME INSTALLS, MOVED INTO THE IMAGE ####
+# Three Chordzy CI steps installed tooling on every job because the image had it in the wrong place or
+# not at all (staging 6815's :fire: linux log). Each layer below satisfies one of them in place, so the
+# step finds what it needs and installs nothing. Bump each pin together with the Chordzy file it names.
+
+# 1. Playwright's Chromium, where Chordzy looks for it. Smokescreen/ChromiumSetup.cs pins
+#    PLAYWRIGHT_BROWSERS_PATH to ~/.cache/chordzy/playwright/<version> before its
+#    `playwright install --with-deps chromium`, so the /ms-playwright build above was invisible to it
+#    and every job downloaded Chromium, the headless shell and ffmpeg again (~300 MB). Same version,
+#    same build: link the path it uses to the build already here. The `--with-deps` apt-get still runs
+#    and installs nothing. Bump with ChromiumSetup.PlaywrightVersion and PLAYWRIGHT_VERSION above.
+RUN mkdir -p /root/.cache/chordzy/playwright \
+  && ln -s /ms-playwright "/root/.cache/chordzy/playwright/${PLAYWRIGHT_VERSION}" \
+  && ls "/root/.cache/chordzy/playwright/${PLAYWRIGHT_VERSION}/" | grep -q '^chromium-'
+
+# 2. dotnet-ef for the migration check. .buildkite/hooks/post-checkout runs `dotnet tool restore` against
+#    .config/dotnet-tools.json on every fresh checkout. Restoring the same manifest here puts the package
+#    in /root/.nuget/packages, where that restore finds it without NuGet. Bump with the manifest.
+ARG DOTNET_EF_VERSION="10.0.11"
+RUN mkdir -p /tmp/tools/.config \
+  && printf '{"version":1,"isRoot":true,"tools":{"dotnet-ef":{"version":"%s","commands":["dotnet-ef"],"rollForward":false}}}' "${DOTNET_EF_VERSION}" \
+       > /tmp/tools/.config/dotnet-tools.json \
+  && cd /tmp/tools && dotnet tool restore && dotnet dotnet-ef --version \
+  && rm -rf /tmp/tools \
+  && test -d "/root/.nuget/packages/dotnet-ef/${DOTNET_EF_VERSION}"
+
+# 3. A ready venv for the pitch-detection teacher dry run (ci/pitch-performance/TeacherDryRun.cs): it
+#    pip-installs CPU torch and TuneML/requirements-teacher.txt into a fresh venv per job, ~230 MB from
+#    download.pytorch.org and PyPI each time. A wheel cache does not stop that: with the index reachable,
+#    pip takes the index copy over an equal local wheel. So the venv itself is here, with the pins it
+#    was built from beside it; the job uses it when $PITCH_TEACHER_VENV is set and
+#    /opt/chordzy/requirements-teacher.txt equals its TuneML/requirements-teacher.txt, and builds its
+#    own otherwise. Bump chordzy/requirements-teacher.txt with Chordzy's file.
+ENV PITCH_TEACHER_VENV=/opt/chordzy/teacher-venv
+COPY chordzy/requirements-teacher.txt /opt/chordzy/requirements-teacher.txt
+RUN python3 -m venv "${PITCH_TEACHER_VENV}" \
+  && "${PITCH_TEACHER_VENV}/bin/python" -m pip install --no-cache-dir --disable-pip-version-check \
+       --extra-index-url https://download.pytorch.org/whl/cpu -r /opt/chordzy/requirements-teacher.txt \
+  && "${PITCH_TEACHER_VENV}/bin/python" -c 'import torch, numpy, onnx, onnxruntime, onnxscript; assert torch.__version__.endswith("+cpu"), torch.__version__; print("teacher venv torch", torch.__version__)'
 
 # MySQL server for Chordzy's development requests (Chordzy Docs/Plans/DEV-SPEEDUP.md A4): migration
 # rehearsal and the web-runtime recipe start a private, loopback-only mysqld inside the request's

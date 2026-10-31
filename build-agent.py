@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Build (and push) the buildkite-agent image (formerly maker-builder). Standard library only.
 
-  ./build-agent.py              # build and push :latest and :dotnet-<sdk>-<date>
+  ./build-agent.py              # build and push :latest and :dotnet-<sdk>
   ./build-agent.py --no-push    # build into the local docker only
 
-Both tags point at the same image. The agents pull with `imagePullPolicy: IfNotPresent`, so roll out
-by digest (or the dated tag), never :latest: pin moongate's buildkite/cabin/agent-amd64-patch.yaml and
-unity.Dockerfile's BASE_IMAGE to the printed digest, then `zz app buildkite apply -e cabin`.
+Both tags point at the same image. After the build, unity.Dockerfile's BASE_IMAGE is rewritten to the
+new image's digest, so the Unity lane (./build-unity.py) builds from exactly this agent image; commit
+it with agent.Dockerfile. The cabin agents run the :dotnet-<sdk> tag with imagePullPolicy Always
+(moongate buildkite/cabin/agent-amd64-patch.yaml), so the push plus a restart of the
+buildkite-agent-amd64 StatefulSet rolls it out.
 
 The versioned archives (buildkite-agent, AWS CLI, .NET SDK, regctl, kubectl) are downloaded once into
 the cache (--cache-dir, default ~/.cache/unity3d-buildkite, or $UNITY_DOWNLOAD_CACHE) and handed to
@@ -20,6 +22,7 @@ import download_cache
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DOCKERFILE = 'agent.Dockerfile'
+UNITY_DOCKERFILE = 'unity.Dockerfile'
 REGISTRY = 'containers.oodalolly.camp'
 REPOSITORY = 'buildkite-agent'
 CACHE_DIR = os.environ.get('UNITY_DOWNLOAD_CACHE', os.path.expanduser('~/.cache/unity3d-buildkite'))
@@ -81,11 +84,46 @@ def stage_downloads(cache_dir, args):
     return contexts
 
 
+def image_digest(meta, image):
+    """The built image's digest: buildx's metadata file when it reports one, else the local image's
+    RepoDigests (with the containerd image store, `--load` records the same index digest a push
+    publishes, so a build pushed later by other means pins the same reference)."""
+    if os.path.exists(meta):
+        digest = json.load(open(meta)).get('containerimage.digest')
+        if digest:
+            return digest
+    inspect = subprocess.run(['docker', 'image', 'inspect', '--format', '{{json .RepoDigests}}', image],
+                             capture_output=True, text=True)
+    refs = json.loads(inspect.stdout) if inspect.returncode == 0 and inspect.stdout.strip() else []
+    for ref in refs or []:
+        if '@' in ref:
+            return ref.split('@', 1)[1]
+    return None
+
+
+def pin_unity_base(ref):
+    """Point unity.Dockerfile's ARG BASE_IMAGE at ref, so the Unity lane builds from this agent image."""
+    path = os.path.join(ROOT, UNITY_DOCKERFILE)
+    with open(path) as f:
+        text = f.read()
+    pattern = re.compile(r'^(ARG BASE_IMAGE=")[^"]*(")', re.M)
+    if not pattern.search(text):
+        raise SystemExit(f'{UNITY_DOCKERFILE} has no ARG BASE_IMAGE="..." line to pin')
+    new = pattern.sub(lambda m: f'{m.group(1)}{ref}{m.group(2)}', text, count=1)
+    if new == text:
+        print(f'{UNITY_DOCKERFILE}: BASE_IMAGE already {ref}')
+        return
+    with open(path, 'w') as f:
+        f.write(new)
+    print(f'{UNITY_DOCKERFILE}: BASE_IMAGE pinned to {ref} (commit it with {DOCKERFILE})')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--registry', default=REGISTRY)
     p.add_argument('--tag', help='override the dated tag (:latest is always applied too)')
     p.add_argument('--no-push', action='store_true', help='load into the local docker instead of pushing')
+    p.add_argument('--no-pin', action='store_true', help='leave unity.Dockerfile BASE_IMAGE as it is')
     p.add_argument('--cache-dir', default=CACHE_DIR, help='where archives are kept between builds')
     a = p.parse_args()
 
@@ -102,11 +140,16 @@ def main():
                '--load' if a.no_push else '--push', '.']
         print('+', ' '.join(cmd), flush=True)
         subprocess.run(cmd, cwd=ROOT, check=True)
-        digest = json.load(open(meta)).get('containerimage.digest') if os.path.exists(meta) else None
+        digest = image_digest(meta, images[0])
 
     print('\n'.join(images))
-    if digest and not a.no_push:
-        print(f'{a.registry}/{REPOSITORY}@{digest}')
+    if not digest:
+        print(f'no digest reported for {images[0]}; pin {UNITY_DOCKERFILE} BASE_IMAGE by hand', file=sys.stderr)
+        return 1
+    ref = f'{a.registry}/{REPOSITORY}@{digest}'
+    print(ref)
+    if not a.no_pin:
+        pin_unity_base(ref)
 
 
 if __name__ == '__main__':
