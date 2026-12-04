@@ -9,4 +9,7 @@ case "${UNITY_LICENSE_MODE:-persisted}" in
   hooks|floating)
     echo "--- :unity: license (${UNITY_LICENSE_MODE})"
     unity-license activate ;;
+  # The persisted lease lasts 30 days unless renewed (unity-license renew); renewing here, before each job, keeps
+  # it from lapsing. It never fails the job: a still-valid lease builds, and an expired one fails in Unity itself.
+  persisted) unity-license renew || true ;;
 esac

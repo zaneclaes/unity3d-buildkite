@@ -6,10 +6,10 @@ agent runs (formerly maker-builder, moved here from `MakerHub/src/maker-builder`
 
 | | |
 |---|---|
-| Unity | `6000.6.5f1` (changeset `3ff58d469c8a`) |
+| Unity | `6000.6.8f1` (changeset `237b6593792b`) |
 | Modules | `webgl`, `windows-mono`, `linux-il2cpp`, `mac-mono` |
 | Agent image | `containers.oodalolly.camp/buildkite-agent:dotnet-<sdk>-<date>` (and `:latest`) |
-| Unity base | `containers.oodalolly.camp/maker-builder@sha256:7e0e33…` (the image the amd64 agents run, until buildkite-agent replaces it) |
+| Unity base | `containers.oodalolly.camp/buildkite-agent@sha256:525f9125…` |
 | Image | `containers.oodalolly.camp/buildkite-unity:<unity>` |
 | Deployed by | moongate `buildkite/cabin/agent-unity.yaml` |
 
@@ -36,6 +36,7 @@ unity/conf/asound.conf   ALSA default → null device (pods have no sound card).
 ```
 ./build-agent.py                       # buildkite-agent: push :latest and :dotnet-<sdk>; pins unity.Dockerfile
 ./build-agent.py --no-push             # build into the local docker only (still pins unity.Dockerfile)
+./build-agent.py --no-update           # rebuild the exact Kory and agent package pins in agent.Dockerfile
 ./build-unity.py resolve               # what unity.Dockerfile pins: changeset, archive sizes (~7 GB)
 ./build-unity.py resolve 6000.6.6f1    # look up another version
 ./build-unity.py                       # build and push; prints the tag and the @sha256 digest
@@ -43,9 +44,8 @@ unity/conf/asound.conf   ALSA default → null device (pods have no sound card).
 ```
 
 Each Dockerfile has its own `<name>.Dockerfile.dockerignore`, so the agent build sees only `agent/` and
-`chordzy/`, and the Unity build only `unity/`. The cabin agents run the `:dotnet-<sdk>` tag with
-`imagePullPolicy: Always` (moongate `buildkite/cabin/agent-amd64-patch.yaml`), so a push plus a restart of
-the `buildkite-agent-amd64` StatefulSet rolls a new agent image out; the Unity lane is pinned by digest
+`chordzy/`, and the Unity build only `unity/`. The cabin agents are pinned by digest in moongate `buildkite/cabin/agent-amd64-patch.yaml`;
+update that digest and roll one canary before the remaining `buildkite-agent-amd64` replicas; the Unity lane is pinned by digest
 through unity.Dockerfile's `BASE_IMAGE`, which `build-agent.py` rewrites after every build.
 
 **Chordzy's run-time installs live in the image.** A CI step that downloads tooling on every job is an image
@@ -89,7 +89,7 @@ in the same change.
 
 **Bumping buildkite-agent:** change the version `ARG`s in agent.Dockerfile and run `./build-agent.py`. It
 pushes the `:dotnet-<sdk>` and `:latest` tags, prints the digest, and rewrites unity.Dockerfile's
-`BASE_IMAGE` to it; commit both files together, restart the `buildkite-agent-amd64` StatefulSet, and
+`BASE_IMAGE` to it; commit both files together, update the deployment digest, roll the agents, and
 rebuild the Unity lane.
 
 How the installer lays out modules (verified on 6000.6.5f1): the editor and `TAR_XZ` modules are
@@ -145,3 +145,9 @@ Flags follow GameCI (`--activate-all --include-personal`, `--return-ulf`, `--acq
 Until 2020 this repo built `inzania/unity3d-buildkite` images on Ubuntu 18.04 for Unity 2019 with a
 Helm chart and a shared `.ulf`. That design does not work on Unity 6 (UPGRADE.md §1.1, §3.1) and was
 removed; see git history before this rewrite.
+
+Kory includes its ACP router. The image installs the published `hickoryai/kory-cli` binary and
+links `router-resource-run` to its native compatibility entry point; it does not build or install
+the standalone `router-acp` program. Make router fixes in `$ZP/kory-cli`. Preserve the existing
+`/root/.config/router-acp` credential mount and `ROUTER_ACP_CREDENTIAL_REFRESH=off`: these are
+supported compatibility interfaces, and renaming the directories is not part of a binary upgrade.

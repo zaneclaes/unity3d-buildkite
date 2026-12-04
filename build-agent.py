@@ -15,6 +15,11 @@ the cache (--cache-dir, default ~/.cache/unity3d-buildkite, or $UNITY_DOWNLOAD_C
 the build as read-only contexts, so rebuilds and `buildx prune` never re-download them. With
 $BUILD_ARTIFACTS_PATH set, missing archives are restored from <it>/unity3d-buildkite first and new ones
 are backed up there (download_cache.py). Versions are the ARG defaults in agent.Dockerfile; bump them there.
+
+Kory and its agent packages change often, so their layers are last. Every build rewrites KORY_TAG and
+KORY_SHA256 to kory-cli's newest release, verified by GitHub's asset SHA-256, and updates the agent
+packages its built-in router launches. Commit agent.Dockerfile afterwards. --no-update keeps all pins.
+The existing router-acp configuration paths and credential-refresh policy remain compatible.
 """
 import argparse, datetime, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
 
@@ -50,6 +55,81 @@ DOWNLOADS = {
 def dockerfile_args():
     with open(os.path.join(ROOT, DOCKERFILE)) as f:
         return dict(re.findall(r'^ARG (\w+)="([^"]*)"', f.read(), re.M))
+
+
+KORY_RELEASES = 'https://api.github.com/repos/hickoryai/kory-cli/releases?per_page=30'
+KORY_ASSET = 'kory-x86_64-unknown-linux-gnu.tar.gz'
+
+
+AGY_MANIFEST = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json'
+
+
+def latest_agy():
+    """agy's newest Linux release, from the manifest https://antigravity.google/cli/install.sh reads: its version, the
+    versioned archive URL and the archive's SHA-512."""
+    with urllib.request.urlopen(AGY_MANIFEST, timeout=60) as r:
+        manifest = json.load(r)
+    version, url, sha512 = manifest.get('version', ''), manifest.get('url', ''), manifest.get('sha512', '')
+    if not (re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) and url.startswith('https://')
+            and re.fullmatch(r'[0-9a-f]{128}', sha512)):
+        raise SystemExit(f'agy: malformed release manifest {AGY_MANIFEST}')
+    return version, url, sha512
+
+
+def latest_kory():
+    """kory-cli's newest published release (not a draft, prerelease or the moving `canary`): its tag and the Linux
+    asset's SHA-256, which GitHub records as the asset digest."""
+    request = urllib.request.Request(KORY_RELEASES, headers={'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(request, timeout=60) as r:
+        releases = json.load(r)
+    for release in sorted(releases, key=lambda x: x.get('published_at') or '', reverse=True):
+        if release.get('draft') or release.get('prerelease') or not release.get('tag_name', '').startswith('kory-v'):
+            continue
+        for asset in release.get('assets', []):
+            digest = asset.get('digest') or ''
+            if asset.get('name') == KORY_ASSET and re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+                return release['tag_name'], digest.removeprefix('sha256:')
+    raise SystemExit(f'kory: no published kory-v* release carries {KORY_ASSET} with a sha256 digest')
+
+
+def latest_npm(package):
+    """A package's newest published version on the npm registry."""
+    url = 'https://registry.npmjs.org/' + package.replace('/', '%2F') + '/latest'
+    with urllib.request.urlopen(url, timeout=60) as r:
+        version = json.load(r).get('version', '')
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise SystemExit(f'{package}: no release version from the npm registry')
+    return version
+
+
+def update_high_churn():
+    """Rewrite agent.Dockerfile's high-churn ARG defaults (Kory and every agent package its presets
+    launch) to their newest releases, so every build ships them and the committed file records what it shipped."""
+    tag, sha256 = latest_kory()
+    agy_version, agy_url, agy_sha512 = latest_agy()
+    wanted = {'KORY_TAG': tag, 'KORY_SHA256': sha256,
+              'AGY_VERSION': agy_version, 'AGY_URL': agy_url, 'AGY_SHA512': agy_sha512,
+              # Kory needs all three agent families (operator, 2026-11-11), each exactly as its preset launches
+              # it; every package tracks its newest release, and validate-agent proves all three answer a real turn.
+              'CLAUDE_AGENT_ACP_VERSION': latest_npm('@agentclientprotocol/claude-agent-acp'),
+              'CODEX_ACP_VERSION': latest_npm('@agentclientprotocol/codex-acp'),
+              'CODEX_VERSION': latest_npm('@openai/codex'),
+              'GROK_VERSION': latest_npm('@xai-official/grok')}
+    path = os.path.join(ROOT, DOCKERFILE)
+    with open(path) as f:
+        text = f.read()
+    for name, value in wanted.items():
+        pattern = re.compile(rf'^(ARG {name}=")([^"]*)(")', re.M)
+        current = pattern.search(text)
+        if not current:
+            raise SystemExit(f'{DOCKERFILE} has no ARG {name}="..." line')
+        if current.group(2) != value:
+            print(f'{DOCKERFILE}: {name} {current.group(2)} -> {value}')
+            text = pattern.sub(lambda m: f'{m.group(1)}{value}{m.group(3)}', text, count=1)
+        else:
+            print(f'{DOCKERFILE}: {name} already {value}')
+    with open(path, 'w') as f:
+        f.write(text)
 
 
 def prefetch(cache_dir, url, ctx):
@@ -125,8 +205,12 @@ def main():
     p.add_argument('--no-push', action='store_true', help='load into the local docker instead of pushing')
     p.add_argument('--no-pin', action='store_true', help='leave unity.Dockerfile BASE_IMAGE as it is')
     p.add_argument('--cache-dir', default=CACHE_DIR, help='where archives are kept between builds')
+    p.add_argument('--no-update', action='store_true',
+                   help='build the Kory release and agent packages pinned in agent.Dockerfile')
     a = p.parse_args()
 
+    if not a.no_update:
+        update_high_churn()
     args = dockerfile_args()
     contexts = stage_downloads(a.cache_dir, args)
 
