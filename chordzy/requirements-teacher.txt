@@ -1,0 +1,6 @@
+torch==2.7.1
+numpy==2.2.6
+onnx==1.18.0
+onnxruntime==1.23.2
+onnxscript==0.3.2
+onnx-ir==0.1.9

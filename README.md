@@ -6,10 +6,10 @@ agent runs (formerly maker-builder, moved here from `MakerHub/src/maker-builder`
 
 | | |
 |---|---|
-| Unity | `6000.6.5f1` (changeset `3ff58d469c8a`) |
+| Unity | `6000.6.8f1` (changeset `237b6593792b`) |
 | Modules | `webgl`, `windows-mono`, `linux-il2cpp`, `mac-mono` |
 | Agent image | `containers.oodalolly.camp/buildkite-agent:dotnet-<sdk>-<date>` (and `:latest`) |
-| Unity base | `containers.oodalolly.camp/maker-builder@sha256:7e0e33…` (the image the amd64 agents run, until buildkite-agent replaces it) |
+| Unity base | `containers.oodalolly.camp/buildkite-agent@sha256:525f9125…` |
 | Image | `containers.oodalolly.camp/buildkite-unity:<unity>` |
 | Deployed by | moongate `buildkite/cabin/agent-unity.yaml` |
 
@@ -17,9 +17,10 @@ agent runs (formerly maker-builder, moved here from `MakerHub/src/maker-builder`
 
 ```
 agent.Dockerfile         buildkite-agent: Buildkite agent, .NET, Node, Chrome, Playwright, kubectl, ... Version pins.
-build-agent.py           Build (linux/amd64) and push buildkite-agent; prints the digest to pin.
+build-agent.py           Build (linux/amd64) and push buildkite-agent; pins the digest into unity.Dockerfile.
 agent/                   The @openworkshop/maker-builder package (maker-* CLIs), agent config, entrypoint.
 agent/bin/fetch-cached   Build-time helper: take an archive from the host cache, else download it.
+chordzy/                 Chordzy prerequisites baked into the agent image (the teacher venv's pins).
 unity.Dockerfile         FROM buildkite-agent; Unity deps, editor, modules, scripts. Holds the version pins.
 build-unity.py           Resolve, build (linux/amd64) and push buildkite-unity; prints the digest to pin.
 unity/unity_release.py   Resolver + installer against Unity's release API (stdlib only, runs in the build).
@@ -33,17 +34,25 @@ unity/conf/asound.conf   ALSA default → null device (pods have no sound card).
 ## Building
 
 ```
-./build-agent.py                       # buildkite-agent: push :latest and :dotnet-<sdk>-<date>; prints the digest
-./build-agent.py --no-push             # build into the local docker only
+./build-agent.py                       # buildkite-agent: push :latest and :dotnet-<sdk>; pins unity.Dockerfile
+./build-agent.py --no-push             # build into the local docker only (still pins unity.Dockerfile)
+./build-agent.py --no-update           # rebuild the exact Kory and agent package pins in agent.Dockerfile
 ./build-unity.py resolve               # what unity.Dockerfile pins: changeset, archive sizes (~7 GB)
 ./build-unity.py resolve 6000.6.6f1    # look up another version
 ./build-unity.py                       # build and push; prints the tag and the @sha256 digest
 ./build-unity.py --no-push             # build into the local docker only
 ```
 
-Each Dockerfile has its own `<name>.Dockerfile.dockerignore`, so the agent build sees only `agent/`
-and the Unity build only `unity/`. Agents pull with `IfNotPresent`, so deploy buildkite-agent by digest
-(or its dated tag), never `:latest`.
+Each Dockerfile has its own `<name>.Dockerfile.dockerignore`, so the agent build sees only `agent/` and
+`chordzy/`, and the Unity build only `unity/`. The cabin agents are pinned by digest in moongate `buildkite/cabin/agent-amd64-patch.yaml`;
+update that digest and roll one canary before the remaining `buildkite-agent-amd64` replicas; the Unity lane is pinned by digest
+through unity.Dockerfile's `BASE_IMAGE`, which `build-agent.py` rewrites after every build.
+
+**Chordzy's run-time installs live in the image.** A CI step that downloads tooling on every job is an image
+defect: `agent.Dockerfile` → "Chordzy run-time installs" holds Playwright's Chromium at the path
+`Smokescreen/ChromiumSetup.cs` uses, the `dotnet-ef` tool the `post-checkout` hook restores, and the
+teacher venv (`chordzy/requirements-teacher.txt`, a copy of Chordzy's `TuneML/requirements-teacher.txt`)
+exposed as `$PITCH_TEACHER_VENV`. When a Chordzy job starts downloading something new, add it there.
 
 Requires `docker buildx` with a `linux/amd64` builder and push access to `containers.oodalolly.camp`.
 On Docker Desktop, raise Settings → Resources → Disk usage limit to ~120 GB: the build VM needs the
@@ -78,9 +87,10 @@ share is not mounted, the scripts warn and carry on without it. See `download_ca
 `unity_version` agent tag in moongate's `cabin/agent-unity.yaml`. Chordzy's `version.env` should move
 in the same change.
 
-**Bumping buildkite-agent:** change the version `ARG`s in agent.Dockerfile, `./build-agent.py`, pin the
-printed digest in moongate's `agent-amd64-patch.yaml`, then set unity.Dockerfile's `BASE_IMAGE` to it
-and rebuild the lane.
+**Bumping buildkite-agent:** change the version `ARG`s in agent.Dockerfile and run `./build-agent.py`. It
+pushes the `:dotnet-<sdk>` and `:latest` tags, prints the digest, and rewrites unity.Dockerfile's
+`BASE_IMAGE` to it; commit both files together, update the deployment digest, roll the agents, and
+rebuild the Unity lane.
 
 How the installer lays out modules (verified on 6000.6.5f1): the editor and `TAR_XZ` modules are
 rooted at the install root; `PKG` modules are xar archives whose cpio payload is rooted at the module's
@@ -135,3 +145,9 @@ Flags follow GameCI (`--activate-all --include-personal`, `--return-ulf`, `--acq
 Until 2020 this repo built `inzania/unity3d-buildkite` images on Ubuntu 18.04 for Unity 2019 with a
 Helm chart and a shared `.ulf`. That design does not work on Unity 6 (UPGRADE.md §1.1, §3.1) and was
 removed; see git history before this rewrite.
+
+Kory includes its ACP router. The image installs the published `hickoryai/kory-cli` binary and
+links `router-resource-run` to its native compatibility entry point; it does not build or install
+the standalone `router-acp` program. Make router fixes in `$ZP/kory-cli`. Preserve the existing
+`/root/.config/router-acp` credential mount and `ROUTER_ACP_CREDENTIAL_REFRESH=off`: these are
+supported compatibility interfaces, and renaming the directories is not part of a binary upgrade.

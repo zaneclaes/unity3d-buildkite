@@ -10,7 +10,15 @@
 #   floating             Lease from a Unity Licensing Server (UNITY_LICENSING_SERVER) per job and
 #                        return it on exit (Pro + Build Server).
 #
-#   unity-license activate|return|status
+#   unity-license activate|return|status|renew|check
+#
+# A persisted activation is a 30-day lease: UnityEntitlementLicense.xml carries an <UpdateDate> 30 days after its
+# IssueDate, and a native box renews it through its signed-in Hub. A pod has no Hub sign-in ("Access token is
+# unavailable"), so nothing renewed it and each replica lost its license 30 days after its one manual activation
+# (buildkite-unity-nixie-beast-0, 2026-11-08). `renew` re-runs the same activation (same machine binding, so no new
+# device on the seat) when the lease is within UNITY_LICENSE_RENEW_DAYS (7) of its UpdateDate, using
+# UNITY_EMAIL/UNITY_PASSWORD from the agent secret (2FA off); pre-command runs it before every persisted-mode job.
+# `check` exits 0 only while the lease is valid; CI's host-fault hold probes with it.
 #
 # Flags are GameCI's (game-ci/cli dist/platforms/ubuntu/steps): --activate-all --include-personal,
 # --return-ulf, --acquire-floating, --return-floating <token>. Credentials are never echoed.
@@ -90,7 +98,51 @@ status() {
   return 0
 }
 
+LICENSE_FILE="$HOME/.config/unity3d/Unity/licenses/UnityEntitlementLicense.xml"
+
+# Seconds until the lease's first <UpdateDate>, or nothing when there is no readable lease.
+lease_seconds_left() {
+  [[ -s "$LICENSE_FILE" ]] || return 0
+  local due
+  due="$(grep -o -m1 '<UpdateDate>[^<]*' "$LICENSE_FILE" | sed 's/<UpdateDate>//')" || return 0
+  [[ -n "$due" ]] || return 0
+  local due_s
+  due_s="$(date -u -d "$due" +%s 2>/dev/null)" || return 0
+  echo $(( due_s - $(date -u +%s) ))
+}
+
+check_lease() {
+  local left
+  left="$(lease_seconds_left)"
+  [[ -n "$left" && "$left" -gt 0 ]] || { say "no valid lease (file ${LICENSE_FILE##*/}: ${left:-absent})"; return 1; }
+  say "lease valid for $(( left / 86400 ))d $(( left % 86400 / 3600 ))h"
+}
+
+renew_lease() {
+  local left days="${UNITY_LICENSE_RENEW_DAYS:-7}"
+  left="$(lease_seconds_left)"
+  if [[ -n "$left" && "$left" -gt $(( days * 86400 )) ]]; then return 0; fi
+  local state="absent"
+  [[ -n "$left" ]] && state="due in $(( left / 3600 ))h"
+  if [[ -z "${UNITY_EMAIL:-}" || -z "${UNITY_PASSWORD:-}" ]]; then
+    say "lease $state: cannot renew without unity_email/unity_password in the buildkite-agent secret"
+    return 0
+  fi
+  say "lease $state: renewing on $(hostname)"
+  # activate_seat exits on failure; a failed renewal must not fail the job by itself (a still-valid lease builds),
+  # so run it in a subshell and report.
+  if ( activate_seat ) >/dev/null 2>&1; then
+    left="$(lease_seconds_left)"
+    say "renewed: lease valid for $(( ${left:-0} / 86400 ))d"
+  else
+    say "renewal failed; the lease stays as it was"
+  fi
+  return 0
+}
+
 case "${1:-}" in
+  renew) [[ "$MODE" == persisted ]] && renew_lease; exit 0 ;;
+  check) check_lease; exit $? ;;
   activate)
     case "$MODE" in
       persisted|hooks) activate_seat ;;
@@ -104,5 +156,5 @@ case "${1:-}" in
       *) say "unknown UNITY_LICENSE_MODE=$MODE"; exit 2 ;;
     esac ;;
   status) status ;;
-  *) echo "usage: unity-license activate|return|status" >&2; exit 2 ;;
+  *) echo "usage: unity-license activate|return|status|renew|check" >&2; exit 2 ;;
 esac
